@@ -222,10 +222,12 @@ label.btn{font-size:15px;color:var(--ink)}
       <section class="panel" aria-labelledby="h-doc">
         <div class="panel-h"><h2 id="h-doc"><span class="step">2</span>Bijlagen (facturen)</h2></div>
         <label class="drop" id="drop" for="fileIn">
-          <strong>Kies of sleep je PDF's</strong>
-          <span class="hint">NS-factuur, NS-reisspecificatie, OV-chipkaart-transactieoverzicht, Arriva. De app leest ze meteen uit, ook zonder internet.</span>
+          <strong>Kies of sleep je PDF's of foto's</strong>
+          <span class="hint">NS-factuur, NS-reisspecificatie, OV-chipkaart-transactieoverzicht, Arriva. De app leest ze meteen uit, ook zonder internet. Een foto van een bon zet de app gratis om naar een PDF.</span>
         </label>
-        <input type="file" id="fileIn" class="sr" multiple accept="application/pdf,.pdf">
+        <input type="file" id="fileIn" class="sr" multiple accept="application/pdf,.pdf,image/*">
+        <div class="btnrow"><label class="btn" for="camIn">📷 Foto van bon maken</label></div>
+        <input type="file" id="camIn" class="sr" accept="image/*" capture="environment">
         <ul class="files" id="files"></ul>
         <div id="analyseOut" class="msg" hidden></div>
         <p class="hint">De app neemt alleen over wat letterlijk in de PDF staat. Controleer de regels bij stap 4 altijd met de factuur.</p>
@@ -1113,6 +1115,7 @@ const drop=$("drop");
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault(); drop.classList.remove("over");}));
 drop.addEventListener("drop",e=>addFiles(e.dataTransfer.files));
 $("fileIn").addEventListener("change",e=>{ addFiles(e.target.files); e.target.value=""; });
+$("camIn").addEventListener("change",e=>{ addFiles(e.target.files); e.target.value=""; });
 function verwijderBijlage(naam){
   M.bijlagen=M.bijlagen.filter(g=>g.naam!==naam);
   M.regels=M.regels.filter(r=>r.bron!==naam);
@@ -1121,14 +1124,70 @@ function verwijderBijlage(naam){
   renderAll(); saveMonthSoon();
 }
 let leesRij=Promise.resolve();
+function isFoto(f){ return /^image\//i.test(f.type||"") || /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i.test(f.name||""); }
 function addFiles(list){
-  [...list].forEach(f=>{
+  const alle=[...list], fotos=alle.filter(isFoto);
+  if(fotos.length) leesRij=leesRij.then(()=>fotosNaarPdf(fotos)).catch(()=>{});
+  alle.filter(f=>!isFoto(f)).forEach(f=>{
     const pdf=/pdf/i.test(f.type)||/\.pdf$/i.test(f.name);
     if(!M.bijlagen.some(b=>b.naam===f.name)) M.bijlagen.push({naam:f.name, factuurnummer:"", soort:""});
     status[f.name]= pdf ? "wacht…" : "geen PDF";
     if(pdf) leesRij=leesRij.then(()=>leesPdf(f)).catch(()=>{});
   });
   renderFiles(); renderMessage(); saveMonthSoon();
+}
+
+/* ---------- foto van een bon -> PDF (lokaal, gratis) ---------- */
+async function laadFoto(f){
+  let bron;
+  try{ bron=await createImageBitmap(f,{imageOrientation:"from-image"}); }
+  catch{
+    bron=await new Promise((ok,nok)=>{ const u=URL.createObjectURL(f), img=new Image();
+      img.onload=()=>{ ok(img); setTimeout(()=>URL.revokeObjectURL(u),1000); };
+      img.onerror=()=>{ URL.revokeObjectURL(u); nok(new Error("deze foto kan de browser niet openen (HEIC?). Zet je camera op JPG of maak een schermafbeelding.")); };
+      img.src=u; });
+  }
+  const w=bron.width, h=bron.height, s=Math.min(1, 2000/Math.max(w,h));
+  const c=document.createElement("canvas"); c.width=Math.max(1,Math.round(w*s)); c.height=Math.max(1,Math.round(h*s));
+  const ctx=c.getContext("2d"); ctx.fillStyle="#fff"; ctx.fillRect(0,0,c.width,c.height); ctx.drawImage(bron,0,0,c.width,c.height);
+  if(bron.close) bron.close();
+  return {data:c.toDataURL("image/jpeg",0.85), w:c.width, h:c.height};
+}
+function fotoPdfNaam(fotos){
+  const d=new Date(), p=n=>String(n).padStart(2,"0");
+  const stam=fotos.length===1 ? String(fotos[0].name||"").replace(/\.[^.]+$/,"").trim() : "";
+  const generiek=!stam || /^(img|pxl|image|photo|foto|dsc|scan|screenshot|schermafbeelding)?[\s_-]*[\d\s_.-]*$/i.test(stam);
+  let basis=(generiek ? `Foto bon ${todayIso()} ${p(d.getHours())}.${p(d.getMinutes())}` : stam).replace(/[\\/:*?"<>|]/g,"");
+  let naam=basis+".pdf", i=2;
+  while(M.bijlagen.some(b=>b.naam===naam)) naam=`${basis} ${i++}.pdf`;
+  return naam;
+}
+async function fotosNaarPdf(fotos){
+  const naam=fotoPdfNaam(fotos);
+  M.bijlagen.push({naam, factuurnummer:"", soort:"Foto → PDF"});
+  status[naam]="foto omzetten…"; renderFiles(); renderMessage();
+  try{
+    const {jsPDF}=window.jspdf; let doc=null;
+    for(const f of fotos){
+      const im=await laadFoto(f), staand=im.h>=im.w, or=staand?"portrait":"landscape";
+      if(!doc) doc=new jsPDF({unit:"mm",format:"a4",orientation:or}); else doc.addPage("a4",or);
+      const pw=doc.internal.pageSize.getWidth(), ph=doc.internal.pageSize.getHeight(), m=10;
+      const sc=Math.min((pw-2*m)/im.w,(ph-2*m)/im.h), iw=im.w*sc, ih=im.h*sc;
+      doc.addImage(im.data,"JPEG",(pw-iw)/2,(ph-ih)/2,iw,ih);
+    }
+    doc.setProperties({title:naam.replace(/\.pdf$/,"")});
+    download(naam, doc.output("blob"));
+    status[naam]=`Foto → PDF · ${fotos.length} p.`;
+    setAnalyse({bestand:naam, soort:"Foto → PDF", nRegels:0, punten:[
+      "De foto staat nu als PDF in je map Downloads. Die PDF voeg je als bijlage toe in AFAS.",
+      "Tekst uit een foto kan de app niet lezen. Vul datum en bedrag van de bon zelf in bij stap 4 (+ Regel toevoegen)."]});
+    renderAll(); saveMonthSoon();
+    openEditor(null); $("eWhy").value="Bon: "+naam;
+  }catch(e){
+    M.bijlagen=M.bijlagen.filter(b=>b.naam!==naam);
+    toast("Foto omzetten lukte niet: "+(e&&e.message||e));
+    renderAll(); saveMonthSoon();
+  }
 }
 
 /* ---------- PDF lokaal uitlezen ---------- */
